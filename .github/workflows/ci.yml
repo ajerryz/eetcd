@@ -2,6 +2,39 @@ name: Intergration Test
 on: [push, pull_request]
 
 jobs:
+  auth:
+    runs-on: ubuntu-22.04
+    name: Authentication / etcd ${{matrix.etcd}}
+    strategy:
+      matrix:
+        etcd: ['3.5.17', '3.6.0']
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:v${{matrix.etcd}}
+        env:
+          ETCD_NAME: auth-test
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+          ETCD_LISTEN_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS: http://127.0.0.1:2380
+          ETCD_INITIAL_CLUSTER: auth-test=http://127.0.0.1:2380
+        ports:
+          - 2379:2379
+        options: >-
+          --health-cmd "etcdctl endpoint health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1.17.2
+        with:
+          otp-version: '26'
+          rebar3-version: '3.22.1'
+      - run: rebar3 ct --suite eetcd_conn_auth_SUITE
+        env:
+          EETCD_AUTH_ENDPOINT: 127.0.0.1:2379
+
   test:
     runs-on: ubuntu-22.04
     name: Erlang/OTP ${{matrix.otp}}

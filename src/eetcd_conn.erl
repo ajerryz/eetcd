@@ -248,16 +248,16 @@ connect(Name, {IP, Port}, GunOpts, Auth) ->
         {ok, http2} ->
             case check_health_remote(Gun) of
                 ok ->
-                    case check_leader_remote(Gun) of
-                        ok ->
-                            case token_remote(Gun, Auth) of
-                                {ok, Token} ->
-                                    try_update_conn(IP, Port, Name, Gun, Token);
-                                {error, AuthReason} ->
-                                    exit_conn("Authenticate", Gun, AuthReason, Name, IP, Port)
+                    case token_remote(Gun, Auth) of
+                        {ok, Token} ->
+                            case check_leader_remote(Gun, Token, Auth) of
+                                {ok, CheckedToken} ->
+                                    try_update_conn(IP, Port, Name, Gun, CheckedToken);
+                                {error, LeaderReason} ->
+                                    exit_conn("Leader Check", Gun, LeaderReason, Name, IP, Port)
                             end;
-                        {error, LeaderReason} ->
-                            exit_conn("No Leader", Gun, LeaderReason, Name, IP, Port)
+                        {error, AuthReason} ->
+                            exit_conn("Authenticate", Gun, AuthReason, Name, IP, Port)
                     end;
                 {error, HealthReason} ->
                     exit_conn("GRPC Unhealthy", Gun, HealthReason, Name, IP, Port)
@@ -405,14 +405,16 @@ do_check_health(connect_all, Data) ->
         freeze_conns := Freezes,
         member_list := Members
     } = Data,
+    Auth = maps:get(authenticate, Data, undefined),
     {NewActives, NewFreezes} =
         lists:foldl(
-          fun({Host, Gun, _Token} = Endpoint, {Health, Freeze}) ->
+          fun({Host, Gun, Token}, {Health, Freeze}) ->
             case check_health_remote(Gun) of
                 ok ->
-                    case check_leader_remote(Gun) of
-                        ok ->
-                            {[Endpoint | Health], Freeze};
+                    case check_leader_remote(Gun, Token, Auth) of
+                        {ok, NewToken} ->
+                            update_checked_token(Name, Host, Token, NewToken),
+                            {[{Host, Gun, NewToken} | Health], Freeze};
                         {error, Reason} ->
                             ets:delete(?ETCD_CONNS, {Host, Name}),
                             gun:close(Gun),
@@ -432,12 +434,15 @@ do_check_health(connect_all, Data) ->
     Data#{active_conns => NewActives, freeze_conns => NewFreezes1};
 do_check_health(random, Data) ->
     #{name := Name, active_conns := ActiveConns} = Data,
+    Auth = maps:get(authenticate, Data, undefined),
     case ActiveConns of
-        [{Host, Gun, _Token}] ->
+        [{Host, Gun, Token}] ->
             case check_health_remote(Gun) of
                 ok ->
-                    case check_leader_remote(Gun) of
-                        ok -> Data;
+                    case check_leader_remote(Gun, Token, Auth) of
+                        {ok, NewToken} ->
+                            update_checked_token(Name, Host, Token, NewToken),
+                            Data#{active_conns => [{Host, Gun, NewToken}]};
                         {error, Reason} ->
                             ets:delete(?ETCD_CONNS, {Host, Name}),
                             gun:close(Gun),
@@ -569,12 +574,39 @@ check_health_remote(Gun) ->
         {error, _Reason} = Err -> Err
     end.
 
-check_leader_remote(Gun) ->
+update_checked_token(_Name, _Host, Token, Token) ->
+    ok;
+update_checked_token(Name, Host, _OldToken, NewToken) ->
+    ets:update_element(?ETCD_CONNS, {Host, Name}, {#eetcd_conn.token, NewToken}),
+    ok.
+
+check_leader_remote(Gun, Token, Auth) ->
+    case check_leader_remote(Gun, Token) of
+        {error, {grpc_error, #{'grpc-status' := ?GRPC_STATUS_UNAUTHENTICATED,
+                              'grpc-message' := <<"etcdserver: invalid auth token">>}}}
+          when Auth =/= undefined ->
+            case token_remote(Gun, Auth) of
+                {ok, NewToken} -> check_leader_remote(Gun, NewToken);
+                {error, _} = Err -> Err
+            end;
+        Result -> Result
+    end.
+
+check_leader_remote(Gun, Token) ->
     Path = <<"/etcdserverpb.Maintenance/Status">>,
     Request = eetcd:with_timeout(#{}, 10000),
-    case eetcd_stream:unary(Gun, Request, 'Etcd.StatusRequest', Path, 'Etcd.StatusResponse', ?HEADERS) of
-        {ok, #{leader := Leader}} when Leader > 0 -> ok;
+    Headers = case Token of
+        undefined -> ?HEADERS;
+        _ -> [{<<"authorization">>, Token} | ?HEADERS]
+    end,
+    case eetcd_stream:unary(Gun, Request, 'Etcd.StatusRequest', Path, 'Etcd.StatusResponse', Headers, false) of
+        {ok, #{leader := Leader}} when Leader > 0 -> {ok, Token};
         {ok, #{errors := Errors, leader := 0}} -> {error, {no_leader, Errors}};
+        %% etcd 3.6.0 restricts Status to root. A valid non-root connection
+        %% can still serve application requests; retain the gRPC health check.
+        {error, {grpc_error, #{'grpc-status' := ?GRPC_STATUS_PERMISSION_DENIED}}}
+          when Token =/= undefined ->
+            {ok, Token};
         {error, _Reason} = Err -> Err
     end.
 
@@ -588,7 +620,7 @@ token_remote(Gun, #{name := Name, password := Passwd}) ->
             undefined -> Req2;
             _ -> maps:put(password, Passwd, Req2)
         end,
-    case eetcd_stream:unary(Gun, Req3, 'Etcd.AuthenticateRequest', Path, 'Etcd.AuthenticateResponse', ?HEADERS) of
+    case eetcd_stream:unary(Gun, Req3, 'Etcd.AuthenticateRequest', Path, 'Etcd.AuthenticateResponse', ?HEADERS, false) of
         {ok, #{token := Token}} -> {ok, Token};
         {error, _Reason} = Err -> Err
     end.

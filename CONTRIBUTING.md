@@ -61,6 +61,17 @@ rebar3 ct
 rebar3 ct --suite eetcd_kv_SUITE
 ```
 
+The authentication regression suite requires a fresh, dedicated etcd server.
+It creates root and application users and enables authentication:
+
+```bash
+EETCD_AUTH_ENDPOINT=127.0.0.1:2379 rebar3 ct --suite eetcd_conn_auth_SUITE
+```
+
+It covers both connection modes, root and application users, token refresh
+during health checks, reconnection, and the endpoint Status API. Without this
+environment variable the suite is skipped.
+
 
 ### Running Code Generator
 

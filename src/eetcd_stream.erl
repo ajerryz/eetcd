@@ -2,7 +2,7 @@
 -module(eetcd_stream).
 
 %% API
--export([unary/4, unary/6]).
+-export([unary/4, unary/6, unary/7]).
 -export([new/2, new/4]).
 -export([data/5]).
 -export([await/4]).
@@ -75,6 +75,13 @@ unary(Request, RequestName, Path, ResponseType) ->
     Http2Headers :: list(),
     EtcdResponse :: {ok, term()} | {error, eetcd_error()}.
 unary(Pid, Request, RequestName, Path, ResponseType, Headers) when is_pid(Pid) ->
+    unary(Pid, Request, RequestName, Path, ResponseType, Headers, true).
+
+%% Connection initialization and health checks refresh tokens themselves:
+%% the connection may not be registered yet, or may be the calling process.
+-spec unary(pid(), map(), atom(), iodata(), atom(), list(), boolean()) ->
+    {ok, term()} | {error, eetcd_error()}.
+unary(Pid, Request, RequestName, Path, ResponseType, Headers, RetryAuth) when is_pid(Pid) ->
     Timeout = maps:get(eetcd_reply_timeout, Request, 9000),
     EncodeBody = eetcd_grpc:encode(identity, maps:remove(eetcd_reply_timeout, Request), RequestName),
     MRef = erlang:monitor(process, Pid),
@@ -86,7 +93,7 @@ unary(Pid, Request, RequestName, Path, ResponseType, Headers) when is_pid(Pid) -
             {response, fin, 200, RespHeaders} ->
                 case eetcd_grpc:grpc_status(RespHeaders) of
                     #{'grpc-status' := ?GRPC_STATUS_UNAUTHENTICATED,
-                        'grpc-message' := <<"etcdserver: invalid auth token">>} ->
+                        'grpc-message' := <<"etcdserver: invalid auth token">>} when RetryAuth ->
                         NewHeaders = eetcd_conn:flush_token(Pid, Headers),
                         StreamRef1 = gun:request(Pid, <<"POST">>, Path, NewHeaders, EncodeBody),
                         case await(Pid, StreamRef1, Timeout, MRef) of

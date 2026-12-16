@@ -61,6 +61,9 @@ open(Name, Hosts) ->
 %% mode.
 %%
 %% `[{name, string()}, {password, string()}]' generates an authentication token based on a given user name and password.
+%% Authentication runs before the Status leader check. When an authenticated
+%% user lacks permission to call Status (as on etcd 3.6.0), only the gRPC health
+%% check is used. Explicit maintenance calls still return permission errors.
 %%
 %% `{tcp_opts, [gen_tcp:connect_option()]}' and `{tls_opts, [ssl:tls_client_option()]}' are the
 %% options for gun:open/3 in Gun 2.0.
